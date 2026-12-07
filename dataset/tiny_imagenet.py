@@ -1,8 +1,10 @@
 """Tiny-ImageNet loaders that preserve the official validation-file layout."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 
 import numpy as np
+from PIL import Image
 import torchvision
 import torchvision.transforms as transforms
 from torch.utils.data import Dataset, Subset
@@ -13,6 +15,36 @@ from dataset.dataset import (
     DATASET_PATHS,
     dirichlet_partition,
 )
+
+
+def _load_rgb_array(path):
+    with Image.open(path) as img:
+        return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+
+class InMemoryImageDataset(Dataset):
+    """Preload all RGB images into a single uint8 numpy array to eliminate disk I/O."""
+
+    def __init__(self, samples, transform=None, num_threads=8):
+        self.samples = list(samples)
+        self.targets = [int(target) for _, target in self.samples]
+        self.transform = transform
+        paths = [path for path, _ in self.samples]
+        if num_threads > 1 and len(paths) > 1:
+            with ThreadPoolExecutor(max_workers=num_threads) as pool:
+                arrays = list(pool.map(_load_rgb_array, paths))
+        else:
+            arrays = [_load_rgb_array(p) for p in paths]
+        self.images = np.stack(arrays, axis=0)
+
+    def __len__(self):
+        return len(self.targets)
+
+    def __getitem__(self, index):
+        image = Image.fromarray(self.images[index])
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, self.targets[index]
 
 
 def tiny_imagenet_transform(train, configs=None):
@@ -89,24 +121,26 @@ class TinyImageNetValidationDataset(Dataset):
         return image, target
 
 
-def load_tiny_imagenet_validation(data_path, transform):
+def load_tiny_imagenet_validation(data_path, transform, in_memory=True):
     """Build a clean validation dataset without moving any images on disk."""
     train_dir = os.path.join(data_path, "train")
     train_dataset = torchvision.datasets.ImageFolder(root=train_dir)
     val_dir = os.path.join(data_path, "val")
     annotations_path = os.path.join(val_dir, "val_annotations.txt")
     if os.path.isfile(annotations_path):
-        return TinyImageNetValidationDataset(
+        val_dataset = TinyImageNetValidationDataset(
             data_path, train_dataset.class_to_idx, transform=transform
         )
-
-    # Some mirrors reorganize val/images into WordNet-ID directories.
-    val_dataset = torchvision.datasets.ImageFolder(root=val_dir, transform=transform)
-    if val_dataset.class_to_idx != train_dataset.class_to_idx:
-        raise ValueError(
-            "Tiny-ImageNet train/val class mappings differ; use the official "
-            "val_annotations.txt layout or matching WordNet-ID directories."
-        )
+    else:
+        # Some mirrors reorganize val/images into WordNet-ID directories.
+        val_dataset = torchvision.datasets.ImageFolder(root=val_dir, transform=transform)
+        if val_dataset.class_to_idx != train_dataset.class_to_idx:
+            raise ValueError(
+                "Tiny-ImageNet train/val class mappings differ; use the official "
+                "val_annotations.txt layout or matching WordNet-ID directories."
+            )
+    if in_memory:
+        return InMemoryImageDataset(val_dataset.samples, transform=transform)
     return val_dataset
 
 
@@ -144,7 +178,7 @@ def equal_size_dirichlet_partition(labels, num_clients, alpha, seed=42):
     return client_indices
 
 
-def load_tiny_imagenet(configs):
+def load_tiny_imagenet(configs, in_memory=True):
     """Load and Dirichlet-partition Tiny-ImageNet's 200-class train split."""
     name = "tiny-imagenet"
     data_path = configs.dataset_path or DATASET_PATHS[name]
@@ -155,15 +189,21 @@ def load_tiny_imagenet(configs):
             f"Tiny-ImageNet training directory not found: {train_dir}. "
             "Pass --dataset_path to the directory containing train/ and val/."
         )
-    train_dataset = torchvision.datasets.ImageFolder(
+    train_transform = tiny_imagenet_transform(train=True, configs=configs)
+    image_folder = torchvision.datasets.ImageFolder(
         root=train_dir,
-        transform=tiny_imagenet_transform(train=True, configs=configs),
+        transform=train_transform,
     )
-    if len(train_dataset.classes) != cfg["num_classes"]:
+    if len(image_folder.classes) != cfg["num_classes"]:
         raise ValueError(
             f"Tiny-ImageNet must contain {cfg['num_classes']} classes, found "
-            f"{len(train_dataset.classes)} under {train_dir}"
+            f"{len(image_folder.classes)} under {train_dir}"
         )
+    train_dataset = (
+        InMemoryImageDataset(image_folder.samples, transform=train_transform)
+        if in_memory
+        else image_folder
+    )
     partition = (
         equal_size_dirichlet_partition
         if getattr(configs, "equal_size", False)

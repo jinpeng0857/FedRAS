@@ -70,6 +70,14 @@ def run():
     logger.info("Setting up server and clients...")
     server_class, client_class = prepare_server_and_clients(configs)
     device = torch.device(configs.device if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+            torch.backends.cuda.matmul.fp32_precision = "tf32"
+            torch.backends.cudnn.conv.fp32_precision = "tf32"
+        else:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
     server = server_class(device, backbone, configs)
     clients = [

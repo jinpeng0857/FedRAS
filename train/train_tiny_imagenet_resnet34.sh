@@ -13,6 +13,11 @@ PYTHON_BIN="${PYTHON_BIN:-/home/ubuntu/anaconda3/envs/vllm/bin/python}"
 DATASET_PATH="${DATASET_PATH:?Set DATASET_PATH to the tiny-imagenet-200 directory}"
 DEVICE="${DEVICE:-cuda:0}"
 
+EXTRA_ARGS=()
+if [[ -n "${RESUME:-}" ]]; then
+  EXTRA_ARGS+=(--resume "$RESUME")
+fi
+
 exec "$PYTHON_BIN" -m train.train_fedacg \
   --method fedacg \
   --fedacg_mode fedacg \
@@ -25,8 +30,8 @@ exec "$PYTHON_BIN" -m train.train_fedacg \
   --equal_size \
   --global_rounds "${ROUNDS:-500}" \
   --local_epochs "${LOCAL_EPOCHS:-3}" \
-  --batch_size "${BATCH_SIZE:-64}" \
-  --num_workers "${NUM_WORKERS:-2}" \
+  --batch_size "${BATCH_SIZE:-128}" \
+  --num_workers "${NUM_WORKERS:-0}" \
   --learning_rate "${LR:-0.05}" \
   --momentum 0.9 \
   --weight_decay 0.0005 \
@@ -47,4 +52,5 @@ exec "$PYTHON_BIN" -m train.train_fedacg \
   --task_name "${TASK_NAME:-tiny_imagenet_resnet34}" \
   --device "$DEVICE" \
   --use_bn_layer \
-  --amp
+  --amp \
+  "${EXTRA_ARGS[@]}"

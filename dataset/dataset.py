@@ -25,6 +25,7 @@ DATASET_PATHS = {
     "cifar100": os.path.join(_DATA_ROOT, "cifar100"),
     "cinic": os.path.join(_DATA_ROOT, "cinic"),
     "imagenet": os.path.join(_DATA_ROOT, "imagenet"),
+    "tiny-imagenet": os.path.join(_DATA_ROOT, "tiny-imagenet-200"),
 }
 
 DATASET_CONFIGS = {
@@ -32,6 +33,7 @@ DATASET_CONFIGS = {
     "cifar100": {"num_classes": 100, "img_size": 32, "mean": [0.5071, 0.4867, 0.4408], "std": [0.2675, 0.2565, 0.2761]},
     "cinic": {"num_classes": 10, "img_size": 32, "mean": [0.47889522, 0.47227842, 0.43047404], "std": [0.24205776, 0.23828046, 0.25874835]},
     "imagenet": {"num_classes": 1000, "img_size": 224, "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
+    "tiny-imagenet": {"num_classes": 200, "img_size": 64, "mean": [0.4802, 0.4481, 0.3975], "std": [0.2302, 0.2265, 0.2262]},
 }
 
 

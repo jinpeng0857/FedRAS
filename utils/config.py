@@ -40,7 +40,7 @@ parser.add_argument("--pretrained", action="store_true", default=False)
 
 # ========== Dataset ==========
 parser.add_argument("--dataset", type=str, default="cifar10",
-                    choices=["cifar10", "cifar100", "cinic", "imagenet"])
+                    choices=["cifar10", "cifar100", "cinic", "imagenet", "tiny-imagenet"])
 parser.add_argument("--dataset_path", type=str, default=None,
                     help="Override default dataset path")
 parser.add_argument("--num_client", type=int, default=100)
@@ -84,6 +84,8 @@ parser.add_argument("--amp", action="store_true", default=True, dest="use_amp",
 parser.add_argument("--no-amp", action="store_false", dest="use_amp",
                     help="Disable automatic mixed precision")
 parser.add_argument("--checkpoint_path", type=str, default="default")
+parser.add_argument("--resume", type=str, default=None,
+                    help="Path to checkpoint to resume from, or 'auto' for latest in checkpoint_path")
 parser.add_argument("--save_freq", type=int, default=50)
 parser.add_argument("--eval_freq", type=int, default=10)
 parser.add_argument("--task_name", type=str, default="default")

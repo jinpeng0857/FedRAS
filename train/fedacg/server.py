@@ -244,31 +244,39 @@ class FedACGServer(BaseServer):
         )
         return self.clean_test_loader
 
-    def evaluate_clean(self, state_dict):
+    def evaluate_clean(self, state_dict, work_backbone=None):
         loader = self._get_clean_test_loader()
         if loader is None:
             return None
 
-        model = copy.deepcopy(self.backbone)
-        model.load_state_dict(state_dict)
-        model.to(self.device)
+        if work_backbone is not None:
+            model = work_backbone
+            model.load_state_dict(state_dict)
+        else:
+            model = copy.deepcopy(self.backbone)
+            model.load_state_dict(state_dict)
+            model.to(self.device)
         model.eval()
 
-        correct = 0
+        amp_device = "cuda" if self.device.type == "cuda" and torch.cuda.is_available() else "cpu"
+        use_amp = bool(getattr(self.configs, "use_amp", False))
+        non_blocking = self.device.type == "cuda"
+        correct = torch.zeros((), dtype=torch.long, device=self.device)
         total = 0
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.amp.autocast(amp_device, enabled=use_amp):
             for data, target in loader:
-                data = data.to(self.device)
-                target = target.to(self.device)
+                data = data.to(self.device, non_blocking=non_blocking)
+                target = target.to(self.device, non_blocking=non_blocking)
                 logits = model(data)
                 if isinstance(logits, dict):
                     logits = logits["logit"]
                 pred = logits.argmax(dim=1)
-                correct += pred.eq(target).sum().item()
+                correct += pred.eq(target).sum()
                 total += target.size(0)
 
-        model.cpu()
-        return correct / total if total > 0 else 0.0
+        if work_backbone is None:
+            model.cpu()
+        return float(correct.item()) / total if total > 0 else 0.0
 
     def aggregate(self, local_weights_list, local_deltas_list, client_ids, client_weights=None):
         """Weighted model averaging plus FedACG momentum update."""
@@ -315,37 +323,55 @@ class FedACGServer(BaseServer):
 
         return avg_weights
 
+    def _resolve_resume_path(self):
+        resume = getattr(self.configs, "resume", None)
+        if not resume:
+            return None
+        if str(resume).lower() == "auto":
+            if not os.path.isdir(self.checkpoint_path):
+                return None
+            existing = sorted(
+                [f for f in os.listdir(self.checkpoint_path)
+                 if f.startswith("model_round") and f.endswith(".pt")],
+                key=lambda x: int("".join(c for c in x if c.isdigit())),
+            )
+            return os.path.join(self.checkpoint_path, existing[-1]) if existing else None
+        return str(resume)
+
+    def _resume_from_checkpoint(self):
+        path = self._resolve_resume_path()
+        if path is None:
+            return 0
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Resume checkpoint not found: {path}")
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        self.backbone.load_state_dict(ckpt["model_state_dict"])
+        if ckpt.get("global_momentum") is not None:
+            self.global_momentum = copy.deepcopy(ckpt["global_momentum"])
+        if ckpt.get("ema_state_dict") is not None:
+            self.ema_state_dict = copy.deepcopy(ckpt["ema_state_dict"])
+        self.best_clean_acc = float(ckpt.get("best_clean_acc", 0.0) or 0.0)
+        self.best_clean_round = ckpt.get("best_clean_round", None)
+        start_round = int(ckpt["round"]) + 1
+        logger.info(
+            f"Resumed from {path} at round {start_round}/{self.global_rounds} "
+            f"(best_clean_acc={self.best_clean_acc:.2%})"
+        )
+        return start_round
+
     def fit(self):
         """Main federated training loop for pure FedACG."""
         self._init_momentum(self.backbone)
-        clients_on_gpu = set()
+        start_round = self._resume_from_checkpoint()
+        work_backbone = copy.deepcopy(self.backbone).to(self.device)
 
-        for r in range(self.global_rounds):
+        for r in range(start_round, self.global_rounds):
             active_clients = self.select_clients()
-            selected_ids = {c.cid for c in active_clients}
             logger.info(f"Round {r}/{self.global_rounds}, clients={len(active_clients)}")
 
             global_state_dict = self._get_lookahead_state()
             current_lr = self._get_round_lr(r)
             logger.info(f"  current round={r}, local_lr={current_lr:.6g}, lr_scheduler={getattr(self.configs, 'lr_scheduler', 'none')}")
-
-            if self.device.type != "cpu":
-                for cid in clients_on_gpu - selected_ids:
-                    self.clients[cid].backbone = self.clients[cid].backbone.cpu()
-                clients_on_gpu.intersection_update(selected_ids)
-
-                for client in active_clients:
-                    if client.cid not in clients_on_gpu:
-                        client.backbone = client.backbone.to(self.device)
-                        clients_on_gpu.add(client.cid)
-
-            for client in active_clients:
-                client.setup(
-                    state_dict=global_state_dict,
-                    device=self.device,
-                    local_lr=current_lr,
-                    global_epoch=r,
-                )
 
             local_weights_list = []
             local_deltas_list = []
@@ -360,6 +386,14 @@ class FedACGServer(BaseServer):
                 if data_len == 0:
                     logger.warning(f"  client{client.cid} has no data, skipped")
                     continue
+
+                client.setup(
+                    state_dict=global_state_dict,
+                    device=self.device,
+                    local_lr=current_lr,
+                    global_epoch=r,
+                    shared_backbone=work_backbone,
+                )
 
                 client_weights.append(data_len)
                 active_ids_with_data.append(client.cid)
@@ -377,11 +411,6 @@ class FedACGServer(BaseServer):
                     for k in report["backbone"]
                 })
 
-                # Reclaim GPU memory immediately after each client finishes
-                if self.device.type != "cpu":
-                    client.backbone = client.backbone.cpu()
-                    clients_on_gpu.discard(client.cid)
-
                 logger.info(
                     f"  client{client.cid} time={elapsed:.1f}s "
                     f"acc={report['accuracy']:.2%} loss={report.get('loss', 0.0):.4f}"
@@ -389,10 +418,6 @@ class FedACGServer(BaseServer):
 
             if len(local_weights_list) == 0:
                 logger.warning(f"  Round {r}: no clients with data, skipping aggregation")
-                if self.device.type != "cpu":
-                    for cid in selected_ids & clients_on_gpu:
-                        self.clients[cid].backbone = self.clients[cid].backbone.cpu()
-                    clients_on_gpu.difference_update(selected_ids)
                 continue
 
             global_state = self.aggregate(
@@ -402,10 +427,6 @@ class FedACGServer(BaseServer):
                 client_weights=client_weights,
             )
             self.backbone.load_state_dict(global_state)
-
-            for client in active_clients:
-                client.backbone.load_state_dict(global_state)
-                client.update_global_model(global_state)
 
             if self.ema_decay > 0:
                 self._update_ema(global_state)
@@ -432,8 +453,12 @@ class FedACGServer(BaseServer):
                 and ((r + 1) % self.configs.eval_clean_every == 0 or is_final)
             )
             if should_eval_clean:
-                global_clean_acc = self.evaluate_clean(self.backbone.state_dict())
-                clean_acc = self.evaluate_clean(self._build_lookahead_anchor())
+                global_clean_acc = self.evaluate_clean(
+                    self.backbone.state_dict(), work_backbone=work_backbone
+                )
+                clean_acc = self.evaluate_clean(
+                    self._build_lookahead_anchor(), work_backbone=work_backbone
+                )
                 if clean_acc is not None:
                     if clean_acc > self.best_clean_acc:
                         self.best_clean_acc = clean_acc

@@ -7,11 +7,11 @@ from torch.utils.data import DataLoader
 
 
 class BaseClient:
-    def __init__(self, cid, device, backbone, configs):
+    def __init__(self, cid, device, backbone, configs, copy_backbone=True):
         self.cid = cid
         self.device = device
         self.configs = configs
-        self.backbone = copy.deepcopy(backbone)
+        self.backbone = copy.deepcopy(backbone) if copy_backbone else backbone
         self.local_epochs = configs.local_epochs
         self.learning_rate = configs.learning_rate
         self.momentum = configs.momentum

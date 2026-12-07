@@ -21,7 +21,7 @@ class FedACGClient(BaseClient):
     """Client used by the pure FedACG training pipeline."""
 
     def __init__(self, cid, device, backbone, configs):
-        super().__init__(cid, device, backbone, configs)
+        super().__init__(cid, device, backbone, configs, copy_backbone=False)
         # global_model is NOT deepcopied here — it would double CPU memory.
         # Instead, the global state dict is stored on CPU in setup()
         # and moved to GPU once per train() call if prox_weight > 0.
@@ -38,8 +38,10 @@ class FedACGClient(BaseClient):
         """Update the cached global state dict (CPU)."""
         self._global_state = state_dict
 
-    def setup(self, state_dict, device, local_lr=None, global_epoch=None):
+    def setup(self, state_dict, device, local_lr=None, global_epoch=None, shared_backbone=None):
         """Load the state sent by the server and recreate the local optimizer."""
+        if shared_backbone is not None:
+            self.backbone = shared_backbone
         self.backbone.load_state_dict(state_dict)
         self._global_state = state_dict
         self.device = device
@@ -56,12 +58,19 @@ class FedACGClient(BaseClient):
             )
 
         lr = local_lr if local_lr is not None else self.learning_rate
-        self.optimizer = torch.optim.SGD(
+        sgd_kwargs = dict(
             params=self.backbone.parameters(),
             lr=lr,
             momentum=self.momentum,
             weight_decay=self.weight_decay,
         )
+        if self.device.type == "cuda":
+            try:
+                self.optimizer = torch.optim.SGD(**sgd_kwargs, fused=True)
+            except (TypeError, RuntimeError):
+                self.optimizer = torch.optim.SGD(**sgd_kwargs)
+        else:
+            self.optimizer = torch.optim.SGD(**sgd_kwargs)
         local_lr_decay = getattr(self.configs, "local_lr_decay", 1.0)
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
             optimizer=self.optimizer,
@@ -72,40 +81,47 @@ class FedACGClient(BaseClient):
         """0.5 * ||theta - theta_global||^2 over trainable parameters.
 
         Uses _global_gpu (pre-moved to GPU in train()) to avoid per-batch CPU→GPU transfer.
-        Falls back to on-demand device move if _global_gpu is not pre-set.
         """
         if self.prox_weight <= 0:
             return None
         if self._global_gpu is None:
             if self._global_state is None:
                 return None
-            self._global_gpu = {n: v.to(self.device) for n, v in self._global_state.items()}
+            self._global_gpu = [
+                self._global_state[n].to(self.device, non_blocking=self.device.type == "cuda")
+                for n, _ in self.backbone.named_parameters()
+            ]
 
-        prox = 0.0
-        for n, p in self.backbone.named_parameters():
-            g = self._global_gpu[n]
-            prox = prox + ((p - g) ** 2).sum()
-        return 0.5 * prox
+        params = list(self.backbone.parameters())
+        diffs = torch._foreach_sub(params, self._global_gpu)
+        norms = torch._foreach_norm(diffs)
+        return 0.5 * sum(n.square() for n in norms)
 
     def train(self):
         self.backbone.train()
 
         # Pre-move global state to GPU once (avoids per-batch CPU→GPU transfer)
+        non_blocking = self.device.type == "cuda"
         if self.prox_weight > 0 and self._global_state is not None:
-            self._global_gpu = {n: v.to(self.device) for n, v in self._global_state.items()}
+            self._global_gpu = [
+                self._global_state[n].to(self.device, non_blocking=non_blocking)
+                for n, _ in self.backbone.named_parameters()
+            ]
         else:
             self._global_gpu = None
 
         amp_device = "cuda" if self.device.type == "cuda" and torch.cuda.is_available() else "cpu"
         scaler = GradScaler(amp_device, enabled=getattr(self.configs, "use_amp", False))
 
-        correct, total = 0, 0
-        running_loss = 0.0
+        correct = torch.zeros((), dtype=torch.long, device=self.device)
+        total = 0
+        running_loss = torch.zeros((), dtype=torch.float32, device=self.device)
         num_batches = 0
 
         for _ in range(self.local_epochs):
             for data, target in self.train_dataloader:
-                data, target = data.to(self.device), target.to(self.device)
+                data = data.to(self.device, non_blocking=non_blocking)
+                target = target.to(self.device, non_blocking=non_blocking)
                 self.optimizer.zero_grad(set_to_none=True)
 
                 with autocast(amp_device, enabled=getattr(self.configs, "use_amp", False)):
@@ -128,9 +144,9 @@ class FedACGClient(BaseClient):
                 scaler.update()
 
                 pred = logits.detach().argmax(dim=1)
-                correct += pred.eq(target).sum().item()
+                correct += pred.eq(target).sum()
                 total += target.size(0)
-                running_loss += float(total_loss.detach().cpu())
+                running_loss += total_loss.detach().float()
                 num_batches += 1
 
         if self.scheduler is not None:
@@ -139,8 +155,8 @@ class FedACGClient(BaseClient):
         # Free GPU-side global state
         self._global_gpu = None
 
-        accuracy = correct / total if total > 0 else 0.0
-        avg_loss = running_loss / num_batches if num_batches > 0 else 0.0
+        accuracy = float(correct.item()) / total if total > 0 else 0.0
+        avg_loss = float(running_loss.item()) / num_batches if num_batches > 0 else 0.0
 
         return {
             "backbone": {k: v.detach().cpu() for k, v in self.backbone.state_dict().items()},
