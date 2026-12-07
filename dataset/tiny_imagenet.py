@@ -5,6 +5,7 @@ import os
 
 import numpy as np
 from PIL import Image
+import torch
 import torchvision
 import torchvision.transforms as transforms
 from torch.utils.data import Dataset, Subset
@@ -25,10 +26,15 @@ def _load_rgb_array(path):
 class InMemoryImageDataset(Dataset):
     """Preload all RGB images into a single uint8 numpy array to eliminate disk I/O."""
 
-    def __init__(self, samples, transform=None, num_threads=8):
+    def __init__(self, samples=None, transform=None, num_threads=8, images=None, targets=None):
+        self.transform = transform
+        if images is not None and targets is not None:
+            self.images = images.numpy() if torch.is_tensor(images) else np.asarray(images, dtype=np.uint8)
+            self.targets = [int(t) for t in (targets.tolist() if torch.is_tensor(targets) else targets)]
+            self.samples = [(None, t) for t in self.targets]
+            return
         self.samples = list(samples)
         self.targets = [int(target) for _, target in self.samples]
-        self.transform = transform
         paths = [path for path, _ in self.samples]
         if num_threads > 1 and len(paths) > 1:
             with ThreadPoolExecutor(max_workers=num_threads) as pool:
@@ -45,6 +51,33 @@ class InMemoryImageDataset(Dataset):
         if self.transform is not None:
             image = self.transform(image)
         return image, self.targets[index]
+
+
+def _load_or_build_in_memory_dataset(samples, transform, cache_path=None):
+    """Load pre-packed uint8 .pt cache if present; otherwise build and save it atomically."""
+    if cache_path and os.path.isfile(cache_path):
+        payload = torch.load(cache_path, map_location="cpu", weights_only=False)
+        return InMemoryImageDataset(
+            transform=transform,
+            images=payload["images"],
+            targets=payload["targets"],
+        )
+    dataset = InMemoryImageDataset(samples=samples, transform=transform)
+    if cache_path:
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            tmp_path = cache_path + ".tmp"
+            torch.save(
+                {
+                    "images": torch.from_numpy(dataset.images),
+                    "targets": torch.tensor(dataset.targets, dtype=torch.int64),
+                },
+                tmp_path,
+            )
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            pass
+    return dataset
 
 
 def tiny_imagenet_transform(train, configs=None):
@@ -123,6 +156,11 @@ class TinyImageNetValidationDataset(Dataset):
 
 def load_tiny_imagenet_validation(data_path, transform, in_memory=True):
     """Build a clean validation dataset without moving any images on disk."""
+    cache_dir = os.environ.get("TINY_IMAGENET_CACHE_DIR") or data_path
+    cache_path = os.path.join(cache_dir, "tiny_imagenet_val_uint8.pt") if in_memory else None
+    if cache_path and os.path.isfile(cache_path):
+        return _load_or_build_in_memory_dataset(None, transform=transform, cache_path=cache_path)
+
     train_dir = os.path.join(data_path, "train")
     train_dataset = torchvision.datasets.ImageFolder(root=train_dir)
     val_dir = os.path.join(data_path, "val")
@@ -140,7 +178,9 @@ def load_tiny_imagenet_validation(data_path, transform, in_memory=True):
                 "val_annotations.txt layout or matching WordNet-ID directories."
             )
     if in_memory:
-        return InMemoryImageDataset(val_dataset.samples, transform=transform)
+        return _load_or_build_in_memory_dataset(
+            val_dataset.samples, transform=transform, cache_path=cache_path
+        )
     return val_dataset
 
 
@@ -183,27 +223,37 @@ def load_tiny_imagenet(configs, in_memory=True):
     name = "tiny-imagenet"
     data_path = configs.dataset_path or DATASET_PATHS[name]
     cfg = DATASET_CONFIGS[name]
-    train_dir = os.path.join(data_path, "train")
-    if not os.path.isdir(train_dir):
-        raise FileNotFoundError(
-            f"Tiny-ImageNet training directory not found: {train_dir}. "
-            "Pass --dataset_path to the directory containing train/ and val/."
-        )
     train_transform = tiny_imagenet_transform(train=True, configs=configs)
-    image_folder = torchvision.datasets.ImageFolder(
-        root=train_dir,
-        transform=train_transform,
-    )
-    if len(image_folder.classes) != cfg["num_classes"]:
-        raise ValueError(
-            f"Tiny-ImageNet must contain {cfg['num_classes']} classes, found "
-            f"{len(image_folder.classes)} under {train_dir}"
+    cache_dir = os.environ.get("TINY_IMAGENET_CACHE_DIR") or data_path
+    cache_path = os.path.join(cache_dir, "tiny_imagenet_train_uint8.pt") if in_memory else None
+
+    if cache_path and os.path.isfile(cache_path):
+        train_dataset = _load_or_build_in_memory_dataset(
+            None, transform=train_transform, cache_path=cache_path
         )
-    train_dataset = (
-        InMemoryImageDataset(image_folder.samples, transform=train_transform)
-        if in_memory
-        else image_folder
-    )
+    else:
+        train_dir = os.path.join(data_path, "train")
+        if not os.path.isdir(train_dir):
+            raise FileNotFoundError(
+                f"Tiny-ImageNet training directory not found: {train_dir}. "
+                "Pass --dataset_path to the directory containing train/ and val/."
+            )
+        image_folder = torchvision.datasets.ImageFolder(
+            root=train_dir,
+            transform=train_transform,
+        )
+        if len(image_folder.classes) != cfg["num_classes"]:
+            raise ValueError(
+                f"Tiny-ImageNet must contain {cfg['num_classes']} classes, found "
+                f"{len(image_folder.classes)} under {train_dir}"
+            )
+        train_dataset = (
+            _load_or_build_in_memory_dataset(
+                image_folder.samples, transform=train_transform, cache_path=cache_path
+            )
+            if in_memory
+            else image_folder
+        )
     partition = (
         equal_size_dirichlet_partition
         if getattr(configs, "equal_size", False)
