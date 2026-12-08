@@ -8,10 +8,12 @@ This server keeps only the FedACG training path:
   5. save standard checkpoints compatible with the main adaptation test.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import math
 from dataset.tiny_imagenet import load_tiny_imagenet_validation, tiny_imagenet_transform
 import os
+import queue
 import time
 
 import torch
@@ -359,11 +361,82 @@ class FedACGServer(BaseServer):
         )
         return start_round
 
+    def _run_round_clients(self, active_clients, global_state_dict, current_lr, round_num, worker_devices, worker_backbones):
+        """Train active clients serially (1 GPU/CPU) or in parallel across multiple GPUs."""
+        valid_clients = []
+        for client in active_clients:
+            data_len = self._get_client_num_samples(client)
+            if data_len == 0:
+                logger.warning(f"  client{client.cid} has no data, skipped")
+                continue
+            valid_clients.append((client, data_len))
+
+        if not valid_clients:
+            return []
+
+        def _train_one(client, data_len, dev, work_backbone):
+            if dev.type == "cuda":
+                torch.cuda.set_device(dev)
+            client.setup(
+                state_dict=global_state_dict,
+                device=dev,
+                local_lr=current_lr,
+                global_epoch=round_num,
+                shared_backbone=work_backbone,
+            )
+            start = time.time()
+            report = client.train()
+            elapsed = time.time() - start
+            delta = {
+                k: report["backbone"][k] - global_state_dict[k]
+                for k in report["backbone"]
+            }
+            logger.info(
+                f"  client{client.cid} [{dev}] time={elapsed:.1f}s "
+                f"acc={report['accuracy']:.2%} loss={report.get('loss', 0.0):.4f}"
+            )
+            return (client.cid, data_len, report, delta, elapsed)
+
+        if len(worker_devices) <= 1:
+            dev, wb = worker_devices[0], worker_backbones[0]
+            return [_train_one(c, n, dev, wb) for c, n in valid_clients]
+
+        task_queue = queue.Queue()
+        for idx, (client, data_len) in enumerate(valid_clients):
+            task_queue.put((idx, client, data_len))
+        results = [None] * len(valid_clients)
+
+        def _gpu_worker(dev, work_backbone):
+            if dev.type == "cuda":
+                torch.cuda.set_device(dev)
+            while True:
+                try:
+                    idx, client, data_len = task_queue.get_nowait()
+                except queue.Empty:
+                    return
+                results[idx] = _train_one(client, data_len, dev, work_backbone)
+
+        with ThreadPoolExecutor(max_workers=len(worker_devices)) as pool:
+            futures = [
+                pool.submit(_gpu_worker, dev, wb)
+                for dev, wb in zip(worker_devices, worker_backbones)
+            ]
+            for fut in futures:
+                fut.result()
+        return results
+
     def fit(self):
         """Main federated training loop for pure FedACG."""
         self._init_momentum(self.backbone)
         start_round = self._resume_from_checkpoint()
-        work_backbone = copy.deepcopy(self.backbone).to(self.device)
+
+        if self.device.type == "cuda" and torch.cuda.device_count() > 1:
+            worker_devices = [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
+            logger.info(f"Multi-GPU client-parallel training enabled on {[str(d) for d in worker_devices]}")
+        else:
+            worker_devices = [self.device]
+        worker_backbones = [copy.deepcopy(self.backbone).to(d) for d in worker_devices]
+        work_backbone = worker_backbones[0]
 
         for r in range(start_round, self.global_rounds):
             active_clients = self.select_clients()
@@ -373,52 +446,26 @@ class FedACGServer(BaseServer):
             current_lr = self._get_round_lr(r)
             logger.info(f"  current round={r}, local_lr={current_lr:.6g}, lr_scheduler={getattr(self.configs, 'lr_scheduler', 'none')}")
 
-            local_weights_list = []
-            local_deltas_list = []
-            client_accs = []
-            client_losses = []
-            client_times = []
-            client_weights = []
-            active_ids_with_data = []
+            round_results = self._run_round_clients(
+                active_clients,
+                global_state_dict,
+                current_lr,
+                r,
+                worker_devices,
+                worker_backbones,
+            )
 
-            for client in active_clients:
-                data_len = self._get_client_num_samples(client)
-                if data_len == 0:
-                    logger.warning(f"  client{client.cid} has no data, skipped")
-                    continue
-
-                client.setup(
-                    state_dict=global_state_dict,
-                    device=self.device,
-                    local_lr=current_lr,
-                    global_epoch=r,
-                    shared_backbone=work_backbone,
-                )
-
-                client_weights.append(data_len)
-                active_ids_with_data.append(client.cid)
-
-                start = time.time()
-                report = client.train()
-                elapsed = time.time() - start
-
-                client_times.append(elapsed)
-                client_accs.append(report["accuracy"])
-                client_losses.append(report.get("loss", 0.0))
-                local_weights_list.append(report["backbone"])
-                local_deltas_list.append({
-                    k: report["backbone"][k] - global_state_dict[k]
-                    for k in report["backbone"]
-                })
-
-                logger.info(
-                    f"  client{client.cid} time={elapsed:.1f}s "
-                    f"acc={report['accuracy']:.2%} loss={report.get('loss', 0.0):.4f}"
-                )
-
-            if len(local_weights_list) == 0:
+            if len(round_results) == 0:
                 logger.warning(f"  Round {r}: no clients with data, skipping aggregation")
                 continue
+
+            active_ids_with_data = [item[0] for item in round_results]
+            client_weights = [item[1] for item in round_results]
+            local_weights_list = [item[2]["backbone"] for item in round_results]
+            client_accs = [item[2]["accuracy"] for item in round_results]
+            client_losses = [item[2].get("loss", 0.0) for item in round_results]
+            local_deltas_list = [item[3] for item in round_results]
+            client_times = [item[4] for item in round_results]
 
             global_state = self.aggregate(
                 local_weights_list,
