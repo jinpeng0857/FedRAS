@@ -124,6 +124,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--global-rounds", type=int, default=500)
     parser.add_argument("--train-batch-size", type=int, default=64)
     parser.add_argument("--eval-batch-size", type=int, default=128)
+    parser.add_argument("--train-num-workers", type=int, default=0)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--max-batches", type=int, default=-1)
     parser.add_argument(
@@ -228,6 +229,7 @@ def stage_train(args: argparse.Namespace) -> Path:
         "--method", "fedacg",
         "--fedacg_mode", "fedacg",
         "--dataset", "cifar100",
+        "--dataset_path", str(args.clean_data_root),
         "--backbone", "resnet34",
         "--alpha", "0.3",
         "--num_client", "100",
@@ -236,7 +238,7 @@ def stage_train(args: argparse.Namespace) -> Path:
         "--global_rounds", str(args.global_rounds),
         "--local_epochs", "3",
         "--batch_size", str(args.train_batch_size),
-        "--num_workers", str(args.num_workers),
+        "--num_workers", str(args.train_num_workers),
         "--learning_rate", "0.05",
         "--momentum", "0.9",
         "--weight_decay", "0.0005",
