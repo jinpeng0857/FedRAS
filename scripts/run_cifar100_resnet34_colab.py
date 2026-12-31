@@ -32,7 +32,6 @@ from typing import Dict, List, Optional, Sequence
 
 
 DEFAULT_METHODS: Sequence[str] = (
-    "source",
     "tent",
     "eata",
     "sar",
@@ -40,12 +39,12 @@ DEFAULT_METHODS: Sequence[str] = (
     "cotta",
     "rotta",
     "petta",
+    "deyo",
     "recap",
     "fedras",
 )
 
 METHOD_DISPLAY: Dict[str, str] = {
-    "source": "Source",
     "tent": "Tent",
     "eata": "EATA",
     "sar": "SAR",
@@ -53,6 +52,7 @@ METHOD_DISPLAY: Dict[str, str] = {
     "cotta": "CoTTA",
     "rotta": "RoTTA",
     "petta": "PeTTA",
+    "deyo": "DeYO",
     "recap": "ReCAP",
     "fedras": "FedRAS",
 }
